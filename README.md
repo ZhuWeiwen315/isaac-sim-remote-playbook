@@ -1,377 +1,203 @@
-# Isaac Sim 远程观察与机械臂控制手册
+# 远程服务器 → Windows：Isaac Sim 实时画面传输方案
 
-供自己重复使用，也可以把本文件直接交给 coding agent。文档整理于 **2026-11-16**；功能与碰撞验证来自 **2026-11-15** 的 RBench 本地实现。路径、GPU、端口、资产是否齐全每次都要重新确认。
+用于任意 Isaac Sim 项目，也可直接交给 agent 执行。服务器运行仿真、渲染和编码，Windows 显示画面，通常无需安装完整 Isaac Sim。本文主要面向 Linux GPU 服务器与 Windows 10/11，更新于 2026-11-16。
 
-**使用效果：Linux 服务器运行 Isaac Sim/RBench，Windows 浏览器观看画面，通过网页控制 Panda 的 7 个关节和夹爪。** 不需要专家轨迹，Windows 不需要安装 Isaac Sim。
+本仓库提供通用部署手册与历史参考实现，不是已安装完成的串流软件；不要求 RBench、Panda 或特定任务。
 
-本仓库是操作手册和实现快照，不能独立运行仿真。运行命令必须在安装好 RBench、Isaac Sim、Isaac Lab 和任务资产的服务器上执行。这里实现的是 HTTP/JPEG 网页客户端，**尚未集成官方 Isaac Sim WebRTC Streaming Client**。
+## 选择路线
 
-## 目录
+| 使用条件 | 方案 | Windows 端 | 前提 |
+| --- | --- | --- | --- |
+| 希望低延迟观看和操作 Isaac 界面 | A：官方 WebRTC | 官方 WebRTC Streaming Client | 支持 NVENC 的 GPU、版本匹配、TCP/UDP 可达 |
+| 只有 SSH/TCP 或需要自定义页面 | B：相机 → HTTP/JPEG | Edge / Chrome | 项目接入相机采集和 HTTP 服务 |
+| 需要浏览器 WebRTC 视频 | 6.0 官方 Docker Compose 网页端，或定制网页端 | 浏览器 | 核对版本、宿主平台与部署要求 |
 
-- [快速启动](#快速启动)
-- [Windows 连接](#windows-连接)
-- [网页操作与运动语义](#网页操作与运动语义)
-- [碰撞设置](#碰撞设置)
-- [参数与诊断](#参数与诊断)
-- [排障](#排障)
-- [给 agent 的调用模板](#给-agent-的调用模板)
-- [实现快照与迁移](#实现快照与迁移)
-- [已验证范围](#已验证范围)
+优先评估 A；UDP 不可达且已有 SSH 时选择 B。B 需要适配项目，历史 RBench 启动器不能直接用于任意 Isaac 应用。“实时”表示画面持续更新；观看 FPS、网络延迟、仿真实时倍率 RTF 应分别测量。
 
-## 快速启动
+## 部署前检查
 
-### 1. 确认服务器环境
+记录 SSH 地址/端口/跳板机、Isaac 版本与安装方式、项目目录与任务入口、GPU/驱动、是否已有服务、Windows 可达地址、UDP 和容器网络条件。
 
-已验证环境：Linux、Isaac Sim 5.1、Isaac Lab、Panda、CPU 物理及 RTX GPU 渲染。Isaac Lab 的具体 API 应以目标 RBench 源码为准，换版本不能直接假定兼容。
-
-历史可运行位置如下，**它们是现场记录，不是其他服务器的默认配置**：
-
-| 项目 | 历史值 |
-| --- | --- |
-| RBench 目录 | `/share/zhuweiwen-local/projects/RBench-liquid-spill-draft-20261114` |
-| Isaac Python | `/share/zhuweiwen-local/envs/rbench-isaac-native/bin/python` |
-| 容器图形库目录 | `/share/zhuweiwen-local/projects/sg100-isaac-live/.graphics` |
-| 示例任务 | `task 18`，内部 ID `L-EXTRACT-01` |
-| 示例端口 | `8093`，实际默认端口为 `8090` |
-
-先查看资源和文件，不要先启动第二个仿真：
+服务器只读检查：
 
 ```bash
 nvidia-smi
-ss -ltnp '( sport = :8090 or sport = :8092 or sport = :8093 )'
-
-cd /path/to/RBench
-ls rbench/remote_view.py rbench/remote_http.py rbench/remote_web.py \
-   rbench/remote_control.py rbench/remote_collision.py scripts/run/remote_view.sh
+ps -eo pid,args
+ss -ltnp
+ss -lunp
 ```
 
-若这些入口不存在，先看[实现快照与迁移](#实现快照与迁移)。不要只安装一个同名 `rbench` 包就假定包含此实现。
+从安装元数据、启动日志和已有脚本确认版本与解释器，先复用已能工作的环境。多 GPU 的 CUDA、Vulkan 和容器编号可能不同，核对实际渲染设备。不要因远程观看而重装环境、终止其他任务或改变资产/物理配置。
 
-### 2. Linux 启动
-
-将路径、GPU 和端口替换为当前机器的值。在已配置好图形环境的服务器上，通常不需要设置 `RBENCH_GRAPHICS_ROOT`。
-
-```bash
-cd /path/to/RBench
-export RBENCH_ISAAC_PYTHON=/path/to/isaac-environment/bin/python
-
-# 仅历史容器需要；应指向含 system/、nvidia/、vulkan.json、egl.json 的现有目录。
-# 不要把这行复制到没有对应目录的机器上。
-# export RBENCH_GRAPHICS_ROOT=/path/to/existing/.graphics
-
-bash scripts/run/remote_view.sh \
-  --task 'task 18' \
-  --gpu-id 2 \
-  --device cpu \
-  --host 127.0.0.1 \
-  --port 8093 \
-  --minimal-scene \
-  --fps 10 \
-  --collision-profile contact
-```
-
-`--gpu-id 2` 是示例，要改为实际空闲的 GPU。`--fps 10` 是相机目标频率，默认是 20；物理频率由任务配置决定，历史任务 18 为 200 Hz。相机频率必须整除物理频率，不要为了提高画面帧率降低物理精度。
-
-判断是否就绪：
+## A：官方 WebRTC
 
 ```text
-REMOTE_HTTP_READY ...     只代表 HTTP 页面已可访问
-RBENCH_REMOTE_READY ...   代表任务、机器人与相机已就绪
+服务器 Isaac Sim → GPU 编码 → TCP 信令 + UDP 媒体 → Windows 官方客户端
 ```
 
-首次启动可能要编译着色器，需要等待。页面打开但暂时没有画面，不代表必须重启进程。省略 `--seconds` 会持续运行；短时验证可添加 `--seconds 120`，计时从场景就绪后开始。
+官方列出的端口为 TCP 49100（信令）和 UDP 47998（媒体）。检查服务器防火墙、云安全组、NAT 和容器网络，并宣告 Windows 实际可达的服务器地址。建议限制到可信来源。GPU 需要支持 NVENC；容器需暴露 GPU 与编码库。参见 [6.0 官方串流说明](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/manual_livestream_clients.html)。
 
-默认输出目录为 `outputs/remote_view/<时间戳>/`。也可指定新的空目录：
+**普通 SSH `-L` 只能转发 TCP，不能直接承载官方 UDP 视频。** 只有 TCP 连通不足以保证出图；可以评估可路由 UDP 的 VPN，或采用 B。
+
+### 版本对应的启动示例
+
+先确认本机安装目录存在 `isaac-sim.streaming.sh`。以下适用于对应发行包；将目录和 `SERVER_REACHABLE_IP` 替换为现场值。
+
+Isaac Sim 5.1：
 
 ```bash
-bash scripts/run/remote_view.sh --task 'task 18' --minimal-scene \
-  --gpu-id 2 --port 8093 --seconds 120 --output /tmp/rbench-view-new-session
+cd /path/to/isaac-sim
+./isaac-sim.streaming.sh \
+  --/app/livestream/publicEndpointAddress=SERVER_REACHABLE_IP \
+  --/app/livestream/port=49100
 ```
 
-频繁使用时，若目标 RBench 的 `rbench/env/session.py` 支持 `RBENCH_KIT_CACHE`，可在启动前指定当前 worker 专用的持久缓存目录，减少重复着色器编译：
+参数依据 [5.1 官方文档](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/manual_livestream_clients.html)。
+
+Isaac Sim 6.0：
 
 ```bash
-export RBENCH_KIT_CACHE="$HOME/.cache/rbench/isaac-remote-worker-1"
+cd /path/to/isaac-sim
+./isaac-sim.streaming.sh \
+  --/exts/omni.kit.livestream.app/primaryStream/publicIp=SERVER_REACHABLE_IP \
+  --/exts/omni.kit.livestream.app/primaryStream/signalPort=49100 \
+  --/exts/omni.kit.livestream.app/primaryStream/streamPort=47998
 ```
 
-目录不能包含空白字符；不同并发 worker 使用不同目录。缓存不代替每次运行独立的输出目录，也不要删除其他实例正在使用的缓存。目标版本未实现这个环境变量时，不要假定设置后有效。
+参数依据 [6.0 官方文档](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/manual_livestream_clients.html)。其他版本、PIP 或容器安装须核对对应入口，不混用参数。已有项目使用自己的 SimulationApp/Isaac Lab 启动器时，应按其版本接入 streaming experience/扩展；不要额外启动一个没有目标任务的实例冒充项目串流。
 
-### 3. 历史服务器命令
+### Windows 连接
 
-以下适用于原有目录仍存在、环境仍有效且 GPU 2/端口 8093 空闲时：
+1. 从 [官方下载页面](https://docs.isaacsim.omniverse.nvidia.com/latest/installation/download.html) 获取适配目标版本的 Windows WebRTC Streaming Client。
+2. 等待服务器应用加载完成，首次启动可能需要编译着色器。
+3. 客户端连接服务器宣告的同一可达 IP；自定义端口前确认客户端支持的配置方式。
+4. 打开目标 USD 或连接实际项目场景，验证连续画面、所需键鼠输入与重连。
+
+官方客户端是桌面应用；服务器 IP 不会自动提供观看网页。
+
+6.0 还提供官方 Docker Compose WebRTC 网页端，可按 [官方网页部署章节](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/manual_livestream_clients.html#web-based-streaming-client-docker-compose) 执行目标版本的配置与启动步骤。该部署支持 Ubuntu 宿主机和 DGX Spark，不支持 Windows/WSL 宿主机；这里的 Windows 是浏览器客户端。网页入口 TCP 8210 不能取代媒体 UDP 端口。官方该版本容器串流要求 host 网络，不能假定仅添加 Docker bridge 的端口映射就能工作。单实例客户端数量和串流方式限制也应核对版本文档，不默认支持多人同时观看。
+
+## B：HTTP/JPEG 网页 + SSH
+
+```text
+Isaac 主线程：仿真 / 渲染 / 相机读帧
+    ↓ 最新帧有界队列，慢接收端跳过旧帧
+CPU 服务：JPEG 编码 / HTTP 页面 / 状态
+    ↓ 服务器 127.0.0.1:8093
+SSH TCP 隧道 → Windows 127.0.0.1:8093 → 浏览器
+```
+
+这是工程接入方案，并非 Isaac 默认 HTTP 功能。新项目需要适配相机 API、渲染和生命周期。本仓库的 [RBench 案例](docs/rbench-example.md) 提供历史实现，不能直接视作通用安装包。
+
+建议为项目实现以下只读接口；它们是接入约定，**不是官方 API**：
+
+| 接口 | 行为 |
+| --- | --- |
+| `GET /` | 观看页和过期状态 |
+| `GET /frame.jpg` | 最新 JPEG，避免缓存旧图 |
+| `GET /stream` | 可选 MJPEG；核对代理缓冲/超时 |
+| `GET /status` | 就绪、帧序号、仿真时间、FPS、RTF、错误及过期标志 |
+
+建议从 640×480、10 FPS、JPEG 质量 75–80 调试，再按实测调整。headless 仍需启用渲染和项目相机支持。相机/物理操作留在主线程，网络与图像排队不能阻塞仿真；采样调度以目标 API 为准。默认只读观看，关节按钮或滑块是独立可选功能。
+
+### 服务器启动和验证
+
+通过项目实际入口开启画面服务，绑定 `127.0.0.1:8093`。没有适用于所有项目的统一启动命令；agent 应读取源码和 `--help` 后给出现场命令。
+
+若项目实现了上述接口：
 
 ```bash
-cd /share/zhuweiwen-local/projects/RBench-liquid-spill-draft-20261114
-export RBENCH_ISAAC_PYTHON=/share/zhuweiwen-local/envs/rbench-isaac-native/bin/python
-export RBENCH_GRAPHICS_ROOT=/share/zhuweiwen-local/projects/sg100-isaac-live/.graphics
-bash scripts/run/remote_view.sh --task 'task 18' --minimal-scene \
-  --gpu-id 2 --port 8093 --fps 10
+curl --noproxy '*' -fsS http://127.0.0.1:8093/status
+curl --noproxy '*' -fsS http://127.0.0.1:8093/frame.jpg -o /tmp/isaac-remote-frame.jpg
 ```
 
-## Windows 连接
+重复检查帧序号和仿真时间是否增长，确认图像有效。HTTP 返回 200 不代表仿真或画面仍在更新。
 
-### 推荐：SSH 转发
+### Windows PowerShell
 
-Windows 只需 OpenSSH 客户端及 Edge/Chrome。先确认可以 SSH 登录服务器。
-
-在 PowerShell 中建立隧道并保持窗口打开：
+需要 OpenSSH 客户端和浏览器。替换 `USER@SERVER`，保持隧道窗口运行：
 
 ```powershell
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:8093:127.0.0.1:8093 USER@SERVER
 ```
 
-在另一个 PowerShell 窗口打开：
+另开窗口：
 
 ```powershell
 Start-Process 'http://127.0.0.1:8093/'
 ```
 
-两边的 `127.0.0.1` 分别指 Windows 本机和 Linux 服务器。浏览器不是在直接访问服务器公网端口。
+SSH 非默认端口加 `-p 2222`，跳板机加 `-J USER@BASTION`。若本地端口被占，将映射改为 `127.0.0.1:8094:127.0.0.1:8093`，浏览器访问 8094。
 
-需要自动开浏览器时，将实现快照中的 `scripts/run/start_rbench_view.ps1` 放到 Windows：
+转发目标的回环地址属于 SSH 登录目标。服务位于容器时，先确认宿主机能访问：将容器 HTTP 端口发布到宿主机回环地址，或按实际拓扑调整转发目标。不要混淆 Windows、SSH 宿主机与容器的 localhost。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\start_rbench_view.ps1 -SshHost USER@SERVER -LocalPort 8093 -RemotePort 8093
-```
+可信局域网可考虑 IP 直连，但服务需监听对应网卡并提供鉴权；跨网络优先 SSH 或受控 HTTPS。不要公开无鉴权控制接口。
 
-`-SshHost` 也可使用已配置的 SSH 别名。历史别名为 `eva12-zhuweiwen`，不保证当前仍有效。
+### 性能调整
 
-若 Windows 的 8093 已被占用，可用本地 8094 映射服务器的 8093：
+JPEG/MJPEG 易于通过 TCP 隧道，但带宽开销较高。估算：`单帧 KB × FPS × 8 / 1000 ≈ Mbps`，100 KB × 10 FPS 约 8 Mbps（未计协议开销）。检查 GPU 并发、渲染耗时、编码与网络后，调整图像频率/分辨率，保留必要物理精度。
 
-```powershell
-.\start_rbench_view.ps1 -SshHost USER@SERVER -LocalPort 8094 -RemotePort 8093
-```
+## 验收与排障
 
-此时浏览器打开 `http://127.0.0.1:8094/`。SSH 密码与首次主机密钥确认在 SSH 窗口完成。
+1. 仿真层：正确目标场景、资产与 GPU，仿真时间推进。
+2. 传输层：WebRTC 媒体建立，或 HTTP 帧序号持续更新。
+3. Windows 层：本机实际持续观看至少 60 秒，记录 FPS、卡顿与重连。
+4. 延迟：与 FPS/RTF 分开记录；跨主机时间戳测延迟需校时，未测则标未知。
 
-### 可选：可信局域网直接访问服务器 IP
-
-服务器启动前创建临时连接码，且不要把真实连接码写入仓库：
-
-```bash
-export RBENCH_REMOTE_TOKEN="$(openssl rand -hex 16)"
-bash scripts/run/remote_view.sh --task 'task 18' --minimal-scene \
-  --gpu-id 2 --host 0.0.0.0 --port 8093
-```
-
-启动终端会显示带连接码的 URL；在 Windows 浏览器访问 `http://SERVER_IP:8093/` 并输入连接码。直接 IP 使用 HTTP，服务本身未提供 HTTPS；跨网络使用 SSH 转发。非回环监听时，程序要求至少 16 个 ASCII 字符的连接码。
-
-## 网页操作与运动语义
-
-| 控件 | 行为 |
+| 现象 | 检查 |
 | --- | --- |
-| J1–J7 的 − / ＋ | 按选定步长修改对应关节目标 |
-| 关节滑块/角度输入 | 设置单关节绝对角度，单位为度 |
-| 步长 | 0.5°、1°、5°、10° |
-| 关节目标速度 | 页面可选 5°/s、15°/s、30°/s |
-| 回到初始姿态 | 按限速回到本次启动姿态，不重置任务和夹爪 |
-| 夹爪滑块/开合按钮 | Panda 总开口 0–80 mm，0% 闭合、100% 张开 |
-| 停止全部运动 | 取消机械臂与夹爪旧目标，以实测位置保持 |
+| WebRTC 黑屏 | 应用是否就绪、NVENC、渲染、UDP、宣告地址及容器/NAT |
+| TCP 可通但无视频 | TCP 不证明 UDP 连通；核对双端日志与必要抓包 |
+| 只有 SSH 可用 | 使用 B，或先验证可路由 UDP 的网络 |
+| 网页有页面无画面 | 相机初始化、渲染循环、实际接口与资产日志 |
+| HTTP 正常但画面静止 | 仿真是否退出、旧帧、缓存或代理缓冲 |
+| Linux 正常 Windows 不通 | SSH、本地端口、跳板机和容器映射 |
+| FPS 低或动作慢 | 分开看 FPS/RTF、GPU 并发、编码和网络 |
+| 改动不生效 | 解释器、导入路径、运行目录与 PID 启动时间 |
 
-这些都是**物理关节驱动**。HTTP 线程只更新目标，Isaac 操作在仿真线程执行；不通过每帧修改机械臂或杯子位姿伪造运动。
+Windows 的 `Test-NetConnection SERVER -Port 49100` 只验证 TCP，不证明 UDP 通畅。
 
-- 没有专家轨迹或自动避障规划。关节限位取自当前 Panda 的软限位。
-- 回位仍可能遇到障碍物；停止按钮不是整个物理世界的暂停键。
-- 速度按仿真时间计算。实时倍率 `rtf=0.1` 时，1 秒仿真大约需要 10 秒墙钟时间。
-- 页面刷新/重连会同步状态，不会自动回位或重放离线操作。
-- **关闭网页或断开 SSH 不会取消服务器已收到的目标。** 断开前需要停止时，应先点击停止。
-- 任务成功、失败或普通回合超时不会终止这个交互入口；液体/任务更新仍继续。
-- 修改代码后，旧进程不会热更新，需要重启对应实例。
+结束时保存需要的状态，在本次启动终端 Ctrl+C 等待退出，再关闭客户端/隧道。仅关闭观看窗口通常不会停止仿真。后台运行需记录会话、PID、日志和停止方式，不批量杀 Python/GPU 进程。
 
-## 碰撞设置
-
-默认使用 `--collision-profile contact`：连续碰撞检测、角运动预测、32 次位置/4 次速度求解，Panda 接触距离 2 mm、物理间距 0.5 mm；圆柱采用凸网格近似，改善薄阀座漏碰。任务 18 的驱动目标每 5 ms 更新一次。
-
-受阻时，关节驱动目标最多偏离实测关节 2°，夹爪总开口驱动误差最多 4 mm，避免误差不断累积。它不是接触力上限，实际运动可能比目标慢。
-
-**杯口保持开放。** 手指从杯口进入空腔是正常行为，杯壁和杯底才应阻挡。不要为了“防穿模”给整个空心杯套一个封口的整体凸包。
-
-保留任务原有角色：任务 18 的分液漏斗、接液杯、支架仍为静态器具，样品烧杯仍可移动，阀门仍用原铰链。静态器具推不动不是碰撞失效。此版本不改变质量、摩擦、资产文件或装配关系，也不模拟玻璃破碎或完整流体反作用力。
-
-对照诊断可使用 `--collision-profile source`；它恢复原场景碰撞参数，但保留本版控制器的限速和误差保护。不要将“球体压力测试通过”解读为所有资产、所有姿态和所有速度绝无数值穿透。
-
-## 参数与诊断
-
-### 常用参数
-
-| 参数 | 作用 |
-| --- | --- |
-| `--task 'task 18'` | 使用当前 RBench 中对应任务 |
-| `--gpu-id N` | 选择渲染 GPU；每次重新检查是否空闲 |
-| `--device cpu` | 历史验证的物理设备 |
-| `--port 8093` | HTTP 监听端口 |
-| `--minimal-scene` | 省略可选房间、背景杂物及随机外观，保留任务器具 |
-| `--workcell-only` | 只省略可选房间，保留其他背景设置 |
-| `--fps 10` | 相机目标频率；必须整除物理频率 |
-| `--width 640 --height 480` | 相机分辨率 |
-| `--quality 80` | JPEG 质量，合法范围 1–95 |
-| `--arm-speed 15` | 初始关节目标速度，合法范围 0.1–45°/s |
-| `--gripper-speed 0.08` | 总开口变化速度，单位 m/s，合法范围 `(0, 0.2]` |
-| `--hdr /path/to/local.hdr` | 替换缺失或未下载的 HDR |
-| `--camera-position X Y Z` | 相机位置 |
-| `--camera-target X Y Z` | 相机目标 |
-| `--render-profile source` | 使用任务原始渲染设置 |
-| `--check-config` | 仅解析并打印配置，不启动 Isaac 或 HTTP |
-
-全部参数以当前源码 `bash scripts/run/remote_view.sh --help` 为准。不要凭文档为其他 Isaac/RBench 版本假造参数。
-
-### 检查状态
-
-```bash
-curl --noproxy '*' -fsS http://127.0.0.1:8093/status
-```
-
-启用了连接码时加上 `-H "X-RBench-Token: $RBENCH_REMOTE_TOKEN"`。重点检查 `stale`、`sim_time_s`、`server_fps`、`rtf`、`collision_profile`、关节实测/目标和夹爪实测/目标。`arm_tracking_limited`、`gripper_tracking_limited` 表示驱动误差正在限幅，不单独证明已经发生碰撞。
-
-HTTP 页面能返回 200，不等于画面持续更新；应同时确认 `/status` 的帧序号及仿真时间在推进。
-
-### 日志与输出
-
-| 文件 | 内容 |
-| --- | --- |
-| `resolved.yaml` | 本次生效的任务、场景和渲染配置 |
-| `collision-settings.json` | contact 模式实际覆写的刚体、碰撞体和角色 |
-| `session.json` | 退出时的会话摘要，含实时倍率和错误 |
-| `failure.txt` | 入口异常时的 Python 栈 |
-
-`max_arm_drift_rad` 沿用旧名称，实际表示相对启动姿态的最大关节位移，手动操作后增大是正常的；跟踪误差另见 `max_arm_tracking_error_rad`。
-
-只读 HTTP 诊断，在 RBench 根目录执行：
-
-```bash
-"$RBENCH_ISAAC_PYTHON" scripts/run/probe_remote_view.py \
-  --url http://127.0.0.1:8093 --output /tmp/rbench-http-probe-new
-```
-
-追加 `--exercise-gripper` 会实际让仿真夹爪闭合、半开、张开；被物体阻挡时诊断可能因无法达到目标而超时。不要把夹持物体时的“无法完全闭合”当作故障。
-
-原生碰撞回归会创建独立测试场景，占用 GPU。它不是连接已有 HTTP 服务的诊断：
-
-```bash
-"$RBENCH_ISAAC_PYTHON" -m scripts.run.probe_remote_collisions \
-  --gpu-id 2 --output /tmp/rbench-contact-proof-new
-```
-
-需要与启动入口相同的图形库环境；该工具要求输出目录尚不存在。普通查看不必运行此测试，也不要在资源繁忙时自动额外启动它。
-
-### HTTP 控制接口（给 agent 集成）
-
-读接口：`GET /status`、`GET /frame.jpg`、`GET /stream`。写接口：`POST /arm`、`POST /gripper`、`POST /stop`。POST 使用 JSON、`Content-Type: application/json`、`X-RBench-Control: 1`；启用连接码时还需要 `X-RBench-Token`。
-
-以下 POST 会真实驱动仿真；关节索引 **0–6** 对应 J1–J7：
-
-```json
-{"action":"jog","joint":0,"delta_deg":1}
-{"action":"set","joint":0,"angle_deg":0}
-{"action":"speed","speed_deg_s":5}
-{"action":"home"}
-```
-
-以上是分别发送到 `/arm` 的四种请求，不能合并成一个多字段请求。`/gripper` 使用 `{"width_m":0.04}`；`/stop` 使用 `{}`。停止完成前应等待对应的应用序号确认，再提交后续动作。不要在断线重试时自动重复累加 `jog`。
-
-### 退出
-
-先按需要停止机器人目标，再在 Linux 启动终端 Ctrl+C，等待保存 `session.json` 并关闭本次实例。Windows 隧道窗口 Ctrl+C 关闭隧道。只关闭网页不等于关闭仿真。不要用 `pkill python`、`killall` 或杀端口的方式清理其他人的仿真。
-
-## 排障
-
-| 现象 | 优先检查/处理 |
-| --- | --- |
-| 网页能打开，没有画面 | 等待 `RBENCH_REMOTE_READY`；检查 `/status`、启动日志、GPU、`failure.txt` |
-| 停留在旧画面，按钮不可用 | 检查帧序号是否增长；孤立的 HTTP 子进程可能还监听，但 Isaac 已退出 |
-| Windows 无法连接 | 先在 Linux 用 curl 验证，再检查 SSH、本地端口和转发映射 |
-| `Address already in use` | 确认占用者，选择新端口；同时修改 Windows RemotePort |
-| SSH 报额外的转发失败 | SSH 别名可能带有旧 `RemoteForward`；使用无额外转发的别名。不要加 `ClearAllForwardings=yes`，它也会清除本次 `-L` |
-| 缺少房间/背景 MDL | 尝试 `--minimal-scene`；只缺房间时可用 `--workcell-only` |
-| 文件存在仍报 USD 无法加载 | 看是否为 Git LFS 指针，是否有缺失的嵌套引用；`--check-config` 不等于完整资产依赖验证 |
-| 缺少 HDR | 提供已安装的真实 HDR 文件；最小模式只在本地 fallback 存在时自动使用它 |
-| Vulkan/EGL/驱动报错 | 确认环境原本能运行 Isaac；历史容器才使用指定 `.graphics` 库，不要直接重装驱动 |
-| 低 FPS、动作很慢 | 检查 GPU 并发、显存与 `rtf`；选空闲 GPU，降低相机请求频率/分辨率，保留物理步长 |
-| 杯壁仍疑似穿透 | 确认旧进程已重启、`collision_profile=contact`；区分开放杯口、简化碰撞网格与实际穿壁 |
-| 漏斗/接液杯推不动 | 当前任务把它们设成静态，不要擅自改为动态或拆掉铰链 |
-| 修改文件后行为没变 | 确认运行目录、实际导入路径、解释器和进程启动时间，然后只重启对应实例 |
-
-历史资产限制：2026-11-15 的现场缺少 LabUtopia 房间、部分背景/USD/MDL 和默认 HDR；任务 8 还缺少必需饮水机资产，因此没有通过任务 8 完整原生画面验收。这是当时的环境记录，后续 agent 应重新检查，不要永远沿用“缺失”的结论。
-
-## 给 agent 的调用模板
-
-将下面整段复制给 agent，替换已知信息；未知项让 agent 先从本机现有环境查找。
+## 给 agent 的通用调用模板
 
 ```text
-请按 isaac-sim-remote-playbook/README.md 帮我启动 Isaac Sim/RBench 远程观察与手动控制。
+请按 isaac-sim-remote-playbook/README.md，建立远程服务器到本地 Windows 的
+Isaac Sim 实时画面传输，默认只读观看，不增加机器人控制、不运行专家轨迹。
 
-目标：在 Windows 浏览器看到服务器的实时任务画面，手动控制 Panda 7 个关节和夹爪；
-不运行专家轨迹。默认使用 contact 碰撞设置，保持资产原有静态/动态角色与装配关系。
+已知信息（未知项请检查现有环境）：
+- SSH 主机/用户/端口/跳板机：<填写>
+- Isaac 版本、安装目录/容器/解释器：<填写或查找>
+- 项目目录、目标场景/任务入口：<填写或查找>
+- UDP 可达情况：<可以/不可以/未知>
+- Windows 观看方式：<官方客户端/浏览器/由你选择>
+- 期望分辨率/FPS：<可选>
 
-已知信息：
-- RBench 根目录：<填写或请先查找>
-- Isaac Python：<填写或请先查找>
-- SSH 主机/别名：<填写；不要索要或记录 SSH 密码>
-- 任务：task 18
-- GPU：先检查空闲情况，不固定为历史编号
-- 端口：先检查，示例 8093
-- 图形库：优先沿用已能运行 Isaac 的环境
-
-执行要求：
-1. 阅读运行目录的 AGENTS.md，检查 Git/进程/GPU/端口与现有入口文件。
-2. 如果已有可用服务，先检查状态；不要擅自重启或结束其他实例。
-3. 如果入口缺失，先检查本仓库 reference 中的快照与目标 RBench API 的兼容性。
-   只合入远程模块/启动器所需内容，不覆盖正在进行的液体修复、任务配置或资产。
-4. 在 RBench 根目录启动；资产不齐时用 --minimal-scene，必需任务资产缺失要明确说明。
-5. 等待 RBENCH_REMOTE_READY，用只读 /status 与帧序号确认真实更新。
-   不要为诊断而自动运行专家、夹爪动作或另一个原生碰撞测试场景。
-6. 给我可复制的 Windows SSH 转发命令和浏览器地址，说明需保持哪个终端开启。
-7. 报告 PID、GPU、端口、日志/输出目录、实测 FPS/RTF 与关闭方式。
-8. 未在 Windows 实测时明确标为“服务器链路已验证，Windows 待验证”。
-9. 此请求不包含提交到原 RBench PR、推送原分支或修改任务资产的授权。
+要求：
+1. 读取目标 AGENTS.md，检查环境、Git、现有服务、GPU、端口及网络拓扑。
+2. 优先复用可用环境，不结束其他实例、不覆盖未提交改动。
+3. 按实际版本官方文档配置 WebRTC；检查 NVENC、TCP/UDP 和宣告 IP。
+   不使用普通 SSH -L 冒充 UDP 视频转发。
+4. 只有 TCP/SSH 时采用 HTTP/JPEG；有入口先复用，无入口按项目 API 实现只读页面。
+   RBench 快照只是案例，先核对接口，不能直接覆盖任意项目。
+5. 保持资产、物理和控制器语义，不自动驱动机器人。
+6. 在实际目标场景检查持续更新，提供可复制的 Windows 命令和地址。
+7. 报告版本、路线、启动命令/目录、PID/GPU/端口、日志、FPS/RTF 与关闭方式。
+8. 区分服务器验证和 Windows 实测；未测延迟不要声称通过低延迟验收。
+9. 不记录密码/私钥/真实令牌，不自动推送目标项目或修改其 PR。
 ```
 
-需要 agent 只排障时，把第一句改为“请诊断现有远程服务，先不要重启或驱动机器人”，并附上 URL、PID 或日志路径。
+## 参考实现与验证边界
 
-## 实现快照与迁移
+- [AGENTS.md](AGENTS.md)：通用执行约定。
+- [RBench 历史案例](docs/rbench-example.md)：专用任务、机械臂控制与碰撞配置。
+- [历史源码快照](reference/remote-control-source-2026-11-15.zip) 与 [来源清单](reference/manifest.json)：供迁移比较，不含完整 Isaac 或资产。
 
-快照位于 [reference/remote-control-source-2026-11-15.zip](reference/remote-control-source-2026-11-15.zip)，校验值和来源见 [reference/manifest.json](reference/manifest.json)。它保留 15 个功能源码、启动器、文档和测试文件，不含完整 RBench、Isaac 安装、资产或凭据。
+本次为文档更新，检查了本地链接、格式和官方版本参数；没有新启动 Isaac 或在 Windows 实测。历史 RBench 验收不能代表其他服务器或官方 WebRTC 已通过验收。
 
-主要模块：
+执行前重新查看目标版本的官方文档：
 
-| 文件 | 责任 |
-| --- | --- |
-| `rbench/remote_view.py` | 持续任务循环、相机采集、主线程物理驱动 |
-| `rbench/remote_http.py` | 独立 HTTP/JPEG 进程、鉴权与有界命令交换 |
-| `rbench/remote_web.py` | 自包含网页，无额外前端构建依赖 |
-| `rbench/remote_control.py` | 七关节 mailbox、限速、停止确认与误差限制 |
-| `rbench/remote_collision.py` | 场景实例的接触设置，不修改源资产 |
-| `scripts/run/remote_view.sh` | Linux 环境与启动入口 |
-| `scripts/run/start_rbench_view.ps1` | Windows 隧道及自动打开浏览器 |
-| `scripts/run/probe_remote_view.py` | HTTP 诊断 |
-| `scripts/run/probe_remote_collisions.py` | 独立原生接触回归 |
-
-迁移流程：
-
-1. 将压缩包解到临时目录，对照目标 RBench 已有实现和 API，确认不是旧版本覆盖新版本。
-2. 首先比较 `resolve_episode`、`RealtimeEnvironment.prepare`、`SimulationSession.launch`、`world`/`robot`/`SceneManager` 接口。
-3. 将需要的远程模块与启动器合入目标 RBench。已有同名文件时先 diff；不要覆盖核心任务、`runtime/environment.py` 或资产。
-4. 用目标 Isaac Python 执行 `--help`、`--check-config` 和相关单元测试，再启动短时最小场景。
-5. 使用最新任务资产重新做接触检查，不把 2026-11-15 的快照测试结果当成新环境验收。
-
-架构为：浏览器 ⇄ SSH/HTTP ⇄ CPU HTTP/JPEG 进程 ⇄ 有界目标/图像队列 ⇄ Isaac 主线程 ⇄ RTX 相机与关节驱动。图像待处理队列容量为 1，慢接收端跳过旧图像；图像刷新与任务物理循环分离。未来迁移到 WebRTC 时，可以保留物理控制主线程与命令交换层，单独替换图像传输，但需要另做兼容性与网络验收。
-
-此独立仓库不更新原 RBench 的 PR。快照是本地实现的保存，不表示已经合并到上游。
-
-## 已验证范围
-
-2026-11-15 本地任务 18 验证结果：
-
-- 48 项远程控制/液体回归/USD 检查通过；Ruff 检查通过。
-- 11 项原生接触检查通过，包含双侧杯壁、开放杯口/底部、真实 Panda 夹持及受阻停止。
-- 接触中最大报告瞬态重叠约 0.196 mm；受阻停止后最大关节漂移约 0.076°。
-- Linux Chromium 完成 7 关节正反向点动、角度输入、滑块、回位、停止、恢复、刷新重连和移动布局检查。
-- 历史空闲条件下约 7 FPS、RTF 0.35；后续 GPU 高并发时约 0.81 FPS、RTF 0.079。它们是不同运行条件下的观察，不是性能保证。
-- Windows 实际网络和 PowerShell 在该轮未完成实机验收；所有速度均为仿真时间语义。
-
-详细历史记录包含在快照的 `docs/REMOTE_*VALIDATION.md`。有关 CCD 与圆柱碰撞的参考：
-
-- [Isaac Sim 5.1 物理基础](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/physics/simulation_fundamentals.html)
-- [NVIDIA 连续碰撞检测](https://docs.omniverse.nvidia.com/kit/docs/omni_physics/107.2/dev_guide/rigid_bodies_articulations/rigid_bodies.html#configure-continuous-collision-detection-on-a-rigid-body)
-
-维护时分别记录“已实现”“已在目标环境验证”和“待验证”，不要把启动页面成功等同于碰撞、网络或任务完成验收。
+- [5.1 串流说明](https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/manual_livestream_clients.html)
+- [6.0 串流说明](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/manual_livestream_clients.html)
+- [官方下载](https://docs.isaacsim.omniverse.nvidia.com/latest/installation/download.html)
+- [容器安装](https://docs.isaacsim.omniverse.nvidia.com/latest/installation/install_container.html)
