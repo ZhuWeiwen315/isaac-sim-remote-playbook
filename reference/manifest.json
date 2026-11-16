@@ -1,0 +1,10 @@
+{
+  "snapshot_date": "2026-11-15",
+  "document_date": "2026-11-16",
+  "archive": "remote-control-source-2026-11-15.zip",
+  "sha256": "2213a4d613d2a108991d104a6c32a85465a489eebf3b4916ca5de06b09de429d",
+  "bytes": 48775,
+  "origin_repository": "https://github.com/Elessar123/RBench",
+  "local_source_workspace": "/share/zhuweiwen-local/projects/RBench-liquid-spill-draft-20261114",
+  "note": "Tested local remote-control snapshot; not a standalone Isaac/RBench distribution and not a claim that these files are merged upstream. Do not overwrite ongoing liquid task work."
+}
